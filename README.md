@@ -40,27 +40,6 @@ A production-quality, real-time face detection and tracking system built with **
 
 ---
 
-## Installation
-
-```bash
-# 1. Clone the repository
-git clone <your-repo-url> face_tracker
-cd face_tracker
-
-# 2. Create a virtual environment
-python -m venv venv
-
-# Windows
-venv\Scripts\activate
-
-# macOS / Linux
-source venv/bin/activate
-
-# 3. Install dependencies
-pip install -r requirements.txt
-```
-
----
 
 ## Model Weights
 
@@ -143,22 +122,6 @@ python pipeline.py --config my_config.yaml
 | `h` / `?` | Print help |
 
 ---
-
-## Benchmarking
-
-```bash
-# 500-frame webcam benchmark (default)
-python benchmark.py
-
-# Custom source and frame count
-python benchmark.py --source video.mp4 --frames 200
-
-# Save latency distribution plot
-python benchmark.py --plot
-
-# Detector only (no tracker overhead)
-python benchmark.py --no-tracker
-```
 
 **Sample output:**
 
@@ -283,5 +246,5 @@ YOLOv8-face weights (if used) are from [akanametov/yolov8-face](https://github.c
 *Built for the AI Face Tracker summer project.*
 
 Running commands-
-1. open terminal in folder and type-  .\venv\Scripts\activate
+1. Open terminal in folder and type-  .\venv\Scripts\activate
 2. Then to run the tracker type - python pipeline.py
