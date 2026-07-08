@@ -1,0 +1,53 @@
+# ============================================================
+# AI Face Tracker — Configuration
+# ============================================================
+# Edit this file to tune every aspect of the pipeline.
+# CLI flags override these values when supplied.
+
+detector:
+  # Path to YOLO weights file.
+  # Use yolov8n.pt (person detection) or a face-specific .pt
+  # e.g. yolov8n-face.pt from akanametov/yolov8-face
+  weights: "weights/yolov8n-face.pt"
+  fallback_weights: "yolov8n.pt"       # downloaded automatically if primary missing
+  conf_threshold: 0.45                 # detection confidence floor [0.0 – 1.0]
+  iou_threshold: 0.45                  # NMS IoU threshold
+  # Detection class IDs to keep. 0 = person (standard COCO), -1 = all
+  # When using a face-only model, set to -1 (model only outputs face class)
+  classes: null                        # null = all classes from face model
+  device: "auto"                       # "cpu" | "cuda" | "mps" | "auto"
+  input_width: 640                     # resize frame to this width before inference
+  warmup_runs: 2                       # dummy inferences at startup
+
+tracker:
+  algorithm: "bytetrack"               # boxmot algorithm key
+  track_thresh: 0.45                   # min detection confidence to start a track
+  match_thresh: 0.80                   # IoU match threshold for association
+  frame_rate: 30                       # expected source FPS (used for Kalman)
+  lost_patience: 30                    # frames to keep a lost track before deleting
+
+capture:
+  camera_index: 0                      # webcam device index
+  target_width: 1280                   # capture resize width (height auto-scaled)
+  queue_maxsize: 2                     # bounded frame queue size (prevents lag buildup)
+  use_dshow: true                      # Windows: use DirectShow backend (more stable)
+
+pipeline:
+  detect_every_n_frames: 1            # run detector every N frames; tracker interpolates
+  show_fps: true
+  show_hud: true                       # overlay HUD panel (faces, frame ID, conf)
+  draw_landmarks: false                # draw face keypoints if model supports
+  font_scale: 0.55
+  box_thickness: 2
+
+logger:
+  output_dir: "output"
+  screenshots_dir: "output/screenshots"
+  log_format: "csv"                    # "csv" | "json"
+  flush_interval: 30                   # flush log buffer every N frames
+  enabled_by_default: true
+
+benchmark:
+  default_frames: 500
+  output_dir: "output/benchmarks"
+  plot_results: true

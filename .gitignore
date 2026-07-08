@@ -1,0 +1,51 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.pyd
+*.so
+*.egg
+*.egg-info/
+dist/
+build/
+.eggs/
+*.pyc
+
+# Virtual environments
+venv/
+env/
+.venv/
+.env
+
+# Model weights (large binary files — use download script instead)
+weights/*.pt
+weights/*.onnx
+weights/*.engine
+weights/*.pth
+!weights/.gitkeep
+
+# Output files (screenshots, logs, benchmarks)
+output/
+!output/.gitkeep
+
+# Jupyter Notebooks
+.ipynb_checkpoints/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Ultralytics cache
+runs/
+
+# Test artifacts
+.pytest_cache/
+htmlcov/
+.coverage
