@@ -51,3 +51,11 @@ benchmark:
   default_frames: 500
   output_dir: "output/benchmarks"
   plot_results: true
+
+recognition:
+  enabled: false                    # set true to activate async recognition in pipeline
+  model: "buffalo_sc"               # InsightFace model: buffalo_sc (fast) or buffalo_l (accurate)
+  threshold: 0.45                   # cosine similarity threshold [0.0 – 1.0]
+                                    # raise to reduce false accepts; lower to reduce false rejects
+  verify_every_n_frames: 30         # re-verify each tracked face every N frames (reduces CPU load)
+  data_dir: "data"                  # encrypted store directory (gitignored)

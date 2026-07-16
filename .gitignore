@@ -49,3 +49,21 @@ runs/
 .pytest_cache/
 htmlcov/
 .coverage
+
+yolov8n.pt
+*.pt
+
+# ── Face Recognition Security (NEVER commit these) ────────────────────────────
+# Encrypted identity store and encryption key
+data/
+!data/.gitkeep
+*.faiss.enc
+*.meta.enc
+*.enc
+*.db
+
+# API keys (treat like passwords)
+api_keys.yaml
+
+# InsightFace downloaded models
+.insightface/

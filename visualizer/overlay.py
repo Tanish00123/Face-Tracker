@@ -153,7 +153,12 @@ class Visualizer:
     # Public methods
     # ------------------------------------------------------------------
 
-    def draw_tracks(self, frame: np.ndarray, tracks: List[Dict]) -> np.ndarray:
+    def draw_tracks(
+        self,
+        frame: np.ndarray,
+        tracks: List[Dict],
+        recognition_results: Optional[Dict[int, dict]] = None,
+    ) -> np.ndarray:
         """
         Draw bounding boxes and IDs for all tracked faces.
 
@@ -163,6 +168,10 @@ class Visualizer:
             BGR frame to draw on (modified *in place*).
         tracks:
             List of dicts from FaceTracker.update().
+        recognition_results:
+            Optional dict mapping track_id -> recognition result dict
+            (with keys: name, score, matched).  When provided, a name
+            label is drawn below the ID label.
 
         Returns
         -------
@@ -192,11 +201,24 @@ class Visualizer:
             else:
                 cv2.rectangle(frame, (x1, y1), (x2, y2), color, self.box_thickness)
 
-            # Label
+            # Track ID + confidence label
             label = f"ID {tid}"
             if self.show_conf:
                 label += f"  {conf:.2f}"
             _draw_label(frame, label, x1, y1, color, self.font_scale, 1)
+
+            # Recognition name label (below track label)
+            if recognition_results and tid in recognition_results:
+                rec = recognition_results[tid]
+                name = rec.get("name", "unknown")
+                matched = rec.get("matched", False)
+                score = rec.get("score", 0.0)
+                # Green for matched identity, yellow for unknown
+                name_color = (0, 220, 80) if matched else (0, 210, 220)
+                name_label = f"{name}  {score:.2f}" if matched else "unknown"
+                # Draw below the box
+                label_y = y2 + int(self.font_scale * 30)
+                _draw_label(frame, name_label, x1, label_y, name_color, self.font_scale, 1)
 
         return frame
 

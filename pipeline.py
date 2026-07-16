@@ -53,6 +53,7 @@ from logger.session_logger import SessionLogger
 from tracker.byte_tracker_wrapper import FaceTracker
 from visualizer.overlay import Visualizer
 
+
 # ── logging setup ──────────────────────────────────────────────────────────────
 logging.basicConfig(
     level=logging.INFO,
@@ -89,8 +90,8 @@ def _get(cfg: dict, *keys, default=None):
 
 _BANNER = r"""
   +=======================================+
-  |        AI FACE TRACKER  v1.0          |
-  |   YOLOv8  +  ByteTrack  +  OpenCV    |
+  |        AI FACE TRACKER  v1.1          |
+  |  YOLOv8  +  ByteTrack  +  ArcFace   |
   +=======================================+
 
   Controls:
@@ -98,6 +99,7 @@ _BANNER = r"""
     s          Screenshot
     l          Toggle logging
     d          Toggle detect-only mode
+    n          Toggle recognition overlay (if --recognize)
     + / -      Adjust confidence (+-0.05)
     r          Reset tracker
     h / ?      Print this help
@@ -110,11 +112,13 @@ Face Tracker Controls
   s          : Save a timestamped screenshot
   l          : Toggle session logging on/off
   d          : Toggle detection-only mode (hide track IDs)
+  n          : Toggle recognition overlay on/off (requires --recognize)
   + or =     : Increase confidence threshold by 0.05
   -          : Decrease confidence threshold by 0.05
   r          : Reset tracker (clear all IDs)
   h or ?     : Print this help
 """
+
 
 
 # ── main pipeline ──────────────────────────────────────────────────────────────
@@ -124,6 +128,7 @@ def run(
     config_path: str = "config.yaml",
     no_track: bool = False,
     verbose: bool = False,
+    recognize: bool = False,
 ) -> None:
     """
     Run the face tracking pipeline.
@@ -138,6 +143,8 @@ def run(
         If True, skip the tracker and only draw detections.
     verbose:
         If True, set log level to DEBUG.
+    recognize:
+        If True, load the ArcFace recognizer and overlay identity names.
     """
     if verbose:
         root_logger.setLevel(logging.DEBUG)
@@ -198,6 +205,54 @@ def run(
         use_dshow=use_dshow,
     )
 
+    # ── Recognition (optional) ──────────────────────────────────────────────────
+    async_recognizer = None
+    if recognize and not no_track:
+        try:
+            from pathlib import Path as _Path
+            from cryptography.fernet import Fernet as _Fernet
+            from recognition.embedder import FaceEmbedder
+            from recognition.identity_store import IdentityStore
+            from recognition.consent_store import ConsentStore
+            from recognition.recognizer import FaceRecognizer
+            from recognition.async_recognizer import AsyncRecognizer
+
+            rec_cfg = _get(cfg, "recognition") or {}
+            data_dir = _Path(rec_cfg.get("data_dir", "data"))
+            key_path = data_dir / ".enc_key"
+            if not key_path.exists():
+                logging.warning(
+                    "Recognition key not found at %s. "
+                    "Start the API server first ('python serve.py') to generate keys.",
+                    key_path,
+                )
+                recognize = False
+            else:
+                enc_key = key_path.read_bytes().strip()
+                embedder = FaceEmbedder(model_name=rec_cfg.get("model", "buffalo_sc"))
+                identity_store = IdentityStore(
+                    index_path=data_dir / "identities.faiss.enc",
+                    meta_path=data_dir / "identities.meta.enc",
+                    encryption_key=enc_key,
+                )
+                consent_store = ConsentStore(db_path=data_dir / "consent.db")
+                recognizer_obj = FaceRecognizer(
+                    embedder=embedder,
+                    identity_store=identity_store,
+                    consent_store=consent_store,
+                    threshold=float(rec_cfg.get("threshold", 0.45)),
+                )
+                async_recognizer = AsyncRecognizer(
+                    recognizer=recognizer_obj,
+                    verify_every_n_frames=int(rec_cfg.get("verify_every_n_frames", 30)),
+                )
+                logging.info("Recognition overlay active (threshold=%.2f)",
+                             float(rec_cfg.get("threshold", 0.45)))
+        except ImportError as exc:
+            logging.warning("Recognition disabled (import failed): %s", exc)
+            recognize = False
+
+
     # ── State ───────────────────────────────────────────────────────────────────
     frame_id = 0
     fps = 0.0
@@ -205,6 +260,8 @@ def run(
     last_detections = []
     last_tracks = []
     t_prev = time.perf_counter()
+    show_recognition = recognize  # toggled by 'n' key
+
 
     window_name = "AI Face Tracker"
     cv2.namedWindow(window_name, cv2.WINDOW_NORMAL)
@@ -227,7 +284,25 @@ def run(
                 visualizer.draw_detections(frame, last_detections)
             else:
                 last_tracks = tracker.update(last_detections, frame)
-                visualizer.draw_tracks(frame, last_tracks)
+
+                # ── Async recognition ─────────────────────────────────────────
+                recognition_results = {}
+                if async_recognizer is not None and show_recognition:
+                    fh, fw = frame.shape[:2]
+                    for t in last_tracks:
+                        tid = t["track_id"]
+                        x1, y1, x2, y2 = [int(v) for v in t["bbox"]]
+                        x1, y1 = max(0, x1), max(0, y1)
+                        x2, y2 = min(fw, x2), min(fh, y2)
+                        if x2 > x1 and y2 > y1:
+                            crop = frame[y1:y2, x1:x2]
+                            async_recognizer.submit(tid, crop, frame_id)
+                        result = async_recognizer.get_result(tid)
+                        if result:
+                            recognition_results[tid] = result
+
+                visualizer.draw_tracks(frame, last_tracks, recognition_results)
+
 
             # Log
             session_log.log_frame(frame_id, timestamp, last_tracks)
@@ -276,9 +351,20 @@ def run(
                 logging.info("Confidence threshold: %.2f", new_t)
             elif key == ord("r") and tracker is not None:
                 tracker.reset()
+                if async_recognizer is not None:
+                    # Evict all cached recognition results when tracks reset
+                    for t in last_tracks:
+                        async_recognizer.evict(t["track_id"])
                 logging.info("Tracker reset.")
+            elif key == ord("n"):
+                if async_recognizer is not None:
+                    show_recognition = not show_recognition
+                    logging.info("Recognition overlay: %s", "ON" if show_recognition else "OFF")
+                else:
+                    logging.info("Recognition not active (start with --recognize).")
             elif key in (ord("h"), ord("?")):
                 print(_HELP)
+
             elif key == 27:  # ESC
                 break
 
@@ -295,7 +381,10 @@ def run(
         )
         video.release()
         session_log.close()
+        if async_recognizer is not None:
+            async_recognizer.shutdown()
         cv2.destroyAllWindows()
+
 
 
 # ── CLI ─────────────────────────────────────────────────────────────────────────
@@ -326,11 +415,17 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Disable tracker; show detections only.",
     )
     p.add_argument(
+        "--recognize", "-R",
+        action="store_true",
+        help="Enable face recognition overlay (requires API server keys).",
+    )
+    p.add_argument(
         "--verbose", "-v",
         action="store_true",
         help="Enable DEBUG logging.",
     )
     return p
+
 
 
 def _parse_source(raw: str):
@@ -350,4 +445,6 @@ if __name__ == "__main__":
         config_path=args.config,
         no_track=args.no_track,
         verbose=args.verbose,
+        recognize=args.recognize,
     )
+

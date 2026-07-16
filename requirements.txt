@@ -21,6 +21,23 @@ matplotlib>=3.7.0
 # Testing
 pytest>=8.0.0
 pytest-timeout>=2.3.0
+httpx>=0.27.0
 
-# Optional: faster image processing (install manually if needed)
-# pillow>=10.0.0
+# ── Face Recognition (post-MVP) ────────────────────────────────────────────────
+# ArcFace embeddings via InsightFace
+insightface>=0.7.3
+onnxruntime>=1.18.0
+
+# Vector similarity search
+faiss-cpu>=1.8.0
+
+# Encryption at rest (AES-128-CBC via Fernet)
+cryptography>=42.0.0
+
+# REST API
+fastapi>=0.111.0
+uvicorn[standard]>=0.30.0
+python-multipart>=0.0.9
+
+# Rate limiting
+slowapi>=0.1.9
