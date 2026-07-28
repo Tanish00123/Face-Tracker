@@ -165,6 +165,7 @@ class AsyncRecognizer:
             result = self.recognizer.recognize(face_crop, queried_by=queried_by)
             return {
                 "name": result["name"],
+                "age": result.get("age"),
                 "score": result["score"],
                 "matched": result["matched"],
                 "identity_id": result.get("identity_id"),

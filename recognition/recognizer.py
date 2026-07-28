@@ -67,6 +67,7 @@ class FaceRecognizer:
         purpose: str,
         retention_days: int,
         enrolled_by: str = "admin",
+        age: Optional[int] = None,
     ) -> str:
         """
         Enroll a new identity.
@@ -111,6 +112,7 @@ class FaceRecognizer:
             name=name,
             embedding=embedding,
             consent_id=consent_id,
+            age=age,
         )
         self.identity_store.save()
 
@@ -198,6 +200,7 @@ class FaceRecognizer:
             "matched": matched,
             "identity_id": result_identity,
             "name": result_name,
+            "age": best.get("age") if matched else None,
             "score": best["score"],
             "candidates": candidates if self.top_k_debug > 1 else [],
         }

@@ -100,6 +100,7 @@ class IdentityStore:
         name: str,
         embedding: np.ndarray,
         consent_id: str,
+        age: Optional[int] = None,
     ) -> None:
         """
         Add a new identity embedding to the store.
@@ -116,6 +117,7 @@ class IdentityStore:
             self._meta[row] = {
                 "identity_id": identity_id,
                 "name": name,
+                "age": age,
                 "consent_id": consent_id,
                 "created_at": datetime.now(timezone.utc).isoformat(),
             }
@@ -151,6 +153,7 @@ class IdentityStore:
                 results.append({
                     "identity_id": meta["identity_id"],
                     "name": meta["name"],
+                    "age": meta.get("age"),
                     "score": float(score),
                 })
             return results

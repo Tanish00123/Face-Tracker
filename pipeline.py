@@ -11,13 +11,16 @@ Modes
     python pipeline.py --source video.mp4       # video file
     python pipeline.py --no-track               # detection only (no tracker)
     python pipeline.py --config custom.yaml     # alternate config
+    python pipeline.py --recognize              # pre-load recognition at startup
 
 Live Controls
 -------------
     q         : quit
+    c         : capture & enroll the current face (name + age prompt in terminal)
     s         : save screenshot
     l         : toggle logging on/off
     d         : toggle detection-only mode
+    n         : toggle recognition name overlay on/off
     +  / =    : raise confidence threshold (+0.05)
     -         : lower confidence threshold (-0.05)
     r         : reset tracker (clears all track IDs)
@@ -38,9 +41,10 @@ from __future__ import annotations
 import argparse
 import logging
 import sys
+import threading
 import time
 from pathlib import Path
-from typing import Optional
+from typing import Dict, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -55,12 +59,135 @@ from visualizer.overlay import Visualizer
 
 
 # ── logging setup ──────────────────────────────────────────────────────────────
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s  %(levelname)-8s  %(name)s: %(message)s",
     datefmt="%H:%M:%S",
 )
 root_logger = logging.getLogger()
+
+
+# ── geometry helpers ───────────────────────────────────────────────────────────
+
+def _iou(a, b) -> float:
+    """Intersection-over-Union of two (x1,y1,x2,y2) boxes."""
+    ax1, ay1, ax2, ay2 = a
+    bx1, by1, bx2, by2 = b
+    ix1, iy1 = max(ax1, bx1), max(ay1, by1)
+    ix2, iy2 = min(ax2, bx2), min(ay2, by2)
+    if ix2 <= ix1 or iy2 <= iy1:
+        return 0.0
+    inter = (ix2 - ix1) * (iy2 - iy1)
+    union = (ax2 - ax1) * (ay2 - ay1) + (bx2 - bx1) * (by2 - by1) - inter
+    return inter / union if union > 0 else 0.0
+
+
+# ── background recognition thread ─────────────────────────────────────────────
+
+class _FrameRecognizer:
+    """
+    Runs ArcFace recognition on full video frames in a background thread.
+
+    Strategy
+    --------
+    1.  Every ``run_every`` frames, the pipeline hands us a full BGR frame
+        and the current track list via ``submit()``.
+    2.  We run ``FaceAnalysis.get(frame)`` on the full frame so InsightFace can
+        do proper landmark alignment (giving the highest accuracy embeddings).
+    3.  Each InsightFace detection is matched to the closest YOLO/ByteTrack box
+        by IoU.  The matched embedding is searched against the FAISS store.
+    4.  Results are cached in ``_cache`` (track_id -> result dict) and read back
+        by the pipeline via ``get_results()``.
+    """
+
+    def __init__(self, recognizer_obj, run_every: int = 25):
+        self.recognizer = recognizer_obj
+        self.run_every = run_every
+        self._cache: Dict[int, dict] = {}   # track_id -> result
+        self._lock = threading.Lock()
+        self._running = False                # True while thread is active
+        self._next_run_frame = 0            # pipeline frame_id of next allowed run
+
+    # ------------------------------------------------------------------
+    def submit(self, frame: np.ndarray, tracks: list, frame_id: int) -> None:
+        """Non-blocking: launch a recognition pass if one is not already running."""
+        if frame_id < self._next_run_frame:
+            return
+        with self._lock:
+            if self._running:
+                return   # previous pass still in progress
+            self._running = True
+            self._next_run_frame = frame_id + self.run_every
+
+        frame_copy  = frame.copy()
+        tracks_copy = list(tracks)   # shallow copy of the list is enough
+        t = threading.Thread(
+            target=self._worker,
+            args=(frame_copy, tracks_copy),
+            daemon=True,
+        )
+        t.start()
+
+    # ------------------------------------------------------------------
+    def get_results(self) -> Dict[int, dict]:
+        """Return the latest cached recognition results (thread-safe snapshot)."""
+        with self._lock:
+            return dict(self._cache)
+
+    def evict(self, track_id: int) -> None:
+        """Remove a stale track from the cache."""
+        with self._lock:
+            self._cache.pop(track_id, None)
+
+    # ------------------------------------------------------------------
+    def _worker(self, frame: np.ndarray, tracks: list) -> None:
+        """Background worker: full-frame InsightFace + FAISS search."""
+        try:
+            # Run InsightFace on the FULL frame for best landmark alignment
+            insight_faces = self.recognizer.embedder._app.get(frame)
+            if not insight_faces:
+                return
+
+            new_results: Dict[int, dict] = {}
+            for t in tracks:
+                tid = t["track_id"]
+                tb  = t["bbox"]   # (x1,y1,x2,y2)
+
+                # Match InsightFace detection to this track by IoU
+                best_face = None
+                best_iou  = 0.25   # minimum IoU to consider a match
+                for face in insight_faces:
+                    iou = _iou(tb, face.bbox.tolist())
+                    if iou > best_iou:
+                        best_iou  = iou
+                        best_face = face
+
+                if best_face is None or best_face.normed_embedding is None:
+                    continue
+
+                emb = np.array(best_face.normed_embedding, dtype=np.float32)
+                candidates = self.recognizer.identity_store.search(emb, top_k=1)
+                if not candidates:
+                    continue
+
+                c       = candidates[0]
+                matched = c["score"] >= self.recognizer.threshold
+                new_results[tid] = {
+                    "matched": matched,
+                    "name":    c["name"] if matched else "Unknown",
+                    "age":     c.get("age") if matched else None,
+                    "score":   c["score"],
+                }
+
+            with self._lock:
+                self._cache.update(new_results)
+
+        except Exception as exc:
+            logging.debug("_FrameRecognizer worker error: %s", exc)
+        finally:
+            with self._lock:
+                self._running = False
 
 
 # ── config helpers ─────────────────────────────────────────────────────────────
@@ -96,10 +223,11 @@ _BANNER = r"""
 
   Controls:
     q          Quit
+    c          Capture & enroll face (name + age)
     s          Screenshot
     l          Toggle logging
     d          Toggle detect-only mode
-    n          Toggle recognition overlay (if --recognize)
+    n          Toggle recognition overlay
     + / -      Adjust confidence (+-0.05)
     r          Reset tracker
     h / ?      Print this help
@@ -109,16 +237,94 @@ _HELP = """
 Face Tracker Controls
 ---------------------
   q          : Quit the application
+  c          : Capture current face and enroll it (prompts for name + age)
   s          : Save a timestamped screenshot
   l          : Toggle session logging on/off
   d          : Toggle detection-only mode (hide track IDs)
-  n          : Toggle recognition overlay on/off (requires --recognize)
+  n          : Toggle recognition overlay on/off
   + or =     : Increase confidence threshold by 0.05
   -          : Decrease confidence threshold by 0.05
   r          : Reset tracker (clear all IDs)
   h or ?     : Print this help
 """
 
+
+# ── recognition init ───────────────────────────────────────────────────────────
+
+def _init_recognition(cfg: dict):
+    """
+    Initialise all face recognition components.
+
+    Auto-creates ``data/`` directory and encryption key if they don't exist,
+    so the user never has to run ``serve.py`` just to enroll a face.
+
+    Returns
+    -------
+    (recognizer_obj, async_recognizer)  — fully initialised and ready.
+    """
+    from recognition.embedder import FaceEmbedder
+    from recognition.identity_store import IdentityStore
+    from recognition.consent_store import ConsentStore
+    from recognition.recognizer import FaceRecognizer
+    from recognition.async_recognizer import AsyncRecognizer
+    from cryptography.fernet import Fernet
+
+    rec_cfg = _get(cfg, "recognition") or {}
+    data_dir = Path(rec_cfg.get("data_dir", "data"))
+    key_path = data_dir / ".enc_key"
+
+    # Auto-generate encryption key on first use
+    if not key_path.exists():
+        data_dir.mkdir(parents=True, exist_ok=True)
+        enc_key = Fernet.generate_key()
+        key_path.write_bytes(enc_key)
+        logging.info("Generated new recognition encryption key: %s", key_path)
+    else:
+        enc_key = key_path.read_bytes().strip()
+
+    embedder = FaceEmbedder(model_name=rec_cfg.get("model", "buffalo_sc"))
+    identity_store = IdentityStore(
+        index_path=data_dir / "identities.faiss.enc",
+        meta_path=data_dir / "identities.meta.enc",
+        encryption_key=enc_key,
+    )
+    consent_store = ConsentStore(db_path=data_dir / "consent.db")
+    recognizer_obj = FaceRecognizer(
+        embedder=embedder,
+        identity_store=identity_store,
+        consent_store=consent_store,
+        threshold=float(rec_cfg.get("threshold", 0.45)),
+    )
+    async_rec = AsyncRecognizer(
+        recognizer=recognizer_obj,
+        verify_every_n_frames=int(rec_cfg.get("verify_every_n_frames", 30)),
+    )
+    logging.info(
+        "Recognition ready (model=%s, threshold=%.2f)",
+        rec_cfg.get("model", "buffalo_sc"),
+        float(rec_cfg.get("threshold", 0.45)),
+    )
+    return recognizer_obj, async_rec
+
+
+# ── enrollment overlay helpers ─────────────────────────────────────────────────
+
+def _draw_status_bar(
+    frame: np.ndarray,
+    text: str,
+    color: Tuple[int, int, int],
+) -> None:
+    """Draw a semi-transparent status bar at the bottom of the frame."""
+    h, w = frame.shape[:2]
+    bar_h = 40
+    overlay = frame.copy()
+    cv2.rectangle(overlay, (0, h - bar_h), (w, h), (20, 20, 20), -1)
+    cv2.addWeighted(overlay, 0.70, frame, 0.30, 0, frame)
+    cv2.putText(
+        frame, text,
+        (12, h - 12),
+        cv2.FONT_HERSHEY_SIMPLEX, 0.60, color, 1, cv2.LINE_AA,
+    )
 
 
 # ── main pipeline ──────────────────────────────────────────────────────────────
@@ -144,7 +350,7 @@ def run(
     verbose:
         If True, set log level to DEBUG.
     recognize:
-        If True, load the ArcFace recognizer and overlay identity names.
+        If True, pre-load the ArcFace recognizer at startup.
     """
     if verbose:
         root_logger.setLevel(logging.DEBUG)
@@ -205,63 +411,60 @@ def run(
         use_dshow=use_dshow,
     )
 
-    # ── Recognition (optional) ──────────────────────────────────────────────────
-    async_recognizer = None
+    # -- Recognition components -----------------------------------------------
+    recognizer_obj  = None   # FaceRecognizer (needed for enroll)
+    frame_recognizer = None  # _FrameRecognizer (background thread)
+    show_recognition = False
+
+    def _try_init_recognition():
+        nonlocal recognizer_obj, frame_recognizer, show_recognition
+        rec_obj, _ = _init_recognition(cfg)
+        recognizer_obj  = rec_obj
+        frame_recognizer = _FrameRecognizer(
+            recognizer_obj,
+            run_every=int(_get(cfg, "recognition", "verify_every_n_frames", default=25)),
+        )
+        show_recognition = True
+        return True
+
     if recognize and not no_track:
         try:
-            from pathlib import Path as _Path
-            from cryptography.fernet import Fernet as _Fernet
-            from recognition.embedder import FaceEmbedder
-            from recognition.identity_store import IdentityStore
-            from recognition.consent_store import ConsentStore
-            from recognition.recognizer import FaceRecognizer
-            from recognition.async_recognizer import AsyncRecognizer
-
-            rec_cfg = _get(cfg, "recognition") or {}
-            data_dir = _Path(rec_cfg.get("data_dir", "data"))
-            key_path = data_dir / ".enc_key"
-            if not key_path.exists():
-                logging.warning(
-                    "Recognition key not found at %s. "
-                    "Start the API server first ('python serve.py') to generate keys.",
-                    key_path,
-                )
-                recognize = False
-            else:
-                enc_key = key_path.read_bytes().strip()
-                embedder = FaceEmbedder(model_name=rec_cfg.get("model", "buffalo_sc"))
-                identity_store = IdentityStore(
-                    index_path=data_dir / "identities.faiss.enc",
-                    meta_path=data_dir / "identities.meta.enc",
-                    encryption_key=enc_key,
-                )
-                consent_store = ConsentStore(db_path=data_dir / "consent.db")
-                recognizer_obj = FaceRecognizer(
-                    embedder=embedder,
-                    identity_store=identity_store,
-                    consent_store=consent_store,
-                    threshold=float(rec_cfg.get("threshold", 0.45)),
-                )
-                async_recognizer = AsyncRecognizer(
-                    recognizer=recognizer_obj,
-                    verify_every_n_frames=int(rec_cfg.get("verify_every_n_frames", 30)),
-                )
-                logging.info("Recognition overlay active (threshold=%.2f)",
-                             float(rec_cfg.get("threshold", 0.45)))
-        except ImportError as exc:
+            _try_init_recognition()
+        except Exception as exc:
             logging.warning("Recognition disabled (import failed): %s", exc)
-            recognize = False
 
+    # Auto-load recognition if saved identities exist on disk
+    if not no_track and frame_recognizer is None:
+        _data_dir = Path(_get(cfg, "recognition", "data_dir", default="data"))
+        if (_data_dir / ".enc_key").exists() and (_data_dir / "identities.faiss.enc").exists():
+            try:
+                print("[Recognition] Saved identities found - loading recognition...")
+                _try_init_recognition()
+                print("[Recognition] Ready. Enrolled faces will be labelled automatically.")
+            except Exception as exc:
+                logging.warning("Could not auto-load recognition: %s", exc)
+
+    # ── Enrollment state machine ────────────────────────────────────────────────
+    # When user presses 'c':
+    #   Phase 1 — auto-capture 3 face crops over ~30 frames
+    #   Phase 2 — prompt for name + age in terminal
+    #   Phase 3 — call recognizer.enroll() and show confirmation
+    enroll = {
+        "active": False,
+        "crops": [],
+        "next_frame": 0,
+    }
+    status_msg       = ""
+    status_msg_until = 0
+    recognition_cache: Dict[int, dict] = {}   # last known results, shown every frame
 
     # ── State ───────────────────────────────────────────────────────────────────
     frame_id = 0
     fps = 0.0
     detect_only = no_track
-    last_detections = []
-    last_tracks = []
+    last_detections: list = []
+    last_tracks: list = []
     t_prev = time.perf_counter()
-    show_recognition = recognize  # toggled by 'n' key
-
 
     window_name = "AI Face Tracker"
     cv2.namedWindow(window_name, cv2.WINDOW_NORMAL)
@@ -273,47 +476,110 @@ def run(
     try:
         for frame, timestamp in video.frames():
             frame_id += 1
+            fh, fw = frame.shape[:2]
 
-            # Run detector (every N frames; tracker interpolates in between)
+            # ── Detection (every N frames) ──────────────────────────────────────
             if frame_id % detect_every == 0:
                 last_detections = detector.detect(frame)
 
-            # Track or detect-only
+            # ── Tracking / detection-only ───────────────────────────────────────
             if detect_only or tracker is None:
                 last_tracks = []
                 visualizer.draw_detections(frame, last_detections)
             else:
                 last_tracks = tracker.update(last_detections, frame)
 
-                # ── Async recognition ─────────────────────────────────────────
-                recognition_results = {}
-                if async_recognizer is not None and show_recognition:
-                    fh, fw = frame.shape[:2]
-                    for t in last_tracks:
-                        tid = t["track_id"]
-                        x1, y1, x2, y2 = [int(v) for v in t["bbox"]]
-                        x1, y1 = max(0, x1), max(0, y1)
-                        x2, y2 = min(fw, x2), min(fh, y2)
-                        if x2 > x1 and y2 > y1:
-                            crop = frame[y1:y2, x1:x2]
-                            async_recognizer.submit(tid, crop, frame_id)
-                        result = async_recognizer.get_result(tid)
-                        if result:
-                            recognition_results[tid] = result
+            # ── Enrollment capture (Phase 1) ────────────────────────────────────
+            if enroll["active"]:
+                if last_detections and frame_id >= enroll["next_frame"]:
+                    # Pick the largest detected face (most likely the enrolling person)
+                    best = max(
+                        last_detections,
+                        key=lambda d: (d["bbox"][2] - d["bbox"][0]) * (d["bbox"][3] - d["bbox"][1]),
+                    )
+                    x1 = max(0, int(best["bbox"][0]))
+                    y1 = max(0, int(best["bbox"][1]))
+                    x2 = min(fw, int(best["bbox"][2]))
+                    y2 = min(fh, int(best["bbox"][3]))
+                    if x2 > x1 and y2 > y1:
+                        enroll["crops"].append(frame[y1:y2, x1:x2].copy())
+                        enroll["next_frame"] = frame_id + 10  # next crop in ~10 frames
 
+                n_caps = len(enroll["crops"])
+
+                if n_caps >= 3:
+                    # Phase 2 — terminal input (briefly pauses display)
+                    enroll["active"] = False
+                    print(f"\n[Enroll] 3 photos captured.")
+                    try:
+                        name = input("[Enroll] Enter name: ").strip()
+                        age_raw = input("[Enroll] Enter age:  ").strip()
+                        age = int(age_raw) if age_raw.isdigit() else None
+
+                        if not name:
+                            status_msg = "Enrollment cancelled (no name entered)"
+                            print("[Enroll] Cancelled — no name given.")
+                        else:
+                            # Ensure recognition components are ready
+                            if recognizer_obj is None:
+                                _try_init_recognition()
+
+                            recognizer_obj.enroll(
+                                name=name,
+                                face_crops=enroll["crops"],
+                                purpose="live_enrollment",
+                                retention_days=365,
+                                enrolled_by="pipeline",
+                                age=age,
+                            )
+                            age_str = f", {age}" if age is not None else ""
+                            label = f"Enrolled: {name}{age_str}"
+                            status_msg = f"✔  {label}"
+                            print(f"[Enroll] {label}")
+
+                            # Enable recognition overlay automatically
+                            show_recognition = True
+
+                    except ValueError as exc:
+                        status_msg = f"Enrollment failed: {exc}"
+                        logging.error("Enrollment error: %s", exc)
+                    except Exception as exc:
+                        status_msg = "Enrollment failed — see console"
+                        logging.error("Enrollment error: %s", exc)
+
+                    enroll["crops"] = []
+                    status_msg_until = frame_id + 120  # show for ~4 s at 30 fps
+
+            # -- Recognition (full-frame, background thread) -------------------
+            recognition_results = None   # None = recognition off
+            if frame_recognizer is not None and show_recognition and not detect_only and last_tracks:
+                # Submit this frame for recognition (non-blocking; skipped if thread busy)
+                frame_recognizer.submit(frame, last_tracks, frame_id)
+                # Merge latest results into persistent cache
+                for tid, res in frame_recognizer.get_results().items():
+                    recognition_cache[tid] = res
+                # Evict IDs no longer being tracked
+                live_ids = {t["track_id"] for t in last_tracks}
+                for stale in list(recognition_cache.keys()):
+                    if stale not in live_ids:
+                        del recognition_cache[stale]
+                        frame_recognizer.evict(stale)
+                recognition_results = recognition_cache
+
+            # ── Draw tracked faces ──────────────────────────────────────────────
+            if not detect_only and tracker is not None:
                 visualizer.draw_tracks(frame, last_tracks, recognition_results)
 
-
-            # Log
+            # ── Log ─────────────────────────────────────────────────────────────
             session_log.log_frame(frame_id, timestamp, last_tracks)
 
-            # FPS
+            # ── FPS ─────────────────────────────────────────────────────────────
             t_now = time.perf_counter()
             dt = t_now - t_prev
             fps = 1.0 / dt if dt > 0 else fps
             t_prev = t_now
 
-            # HUD
+            # ── HUD ─────────────────────────────────────────────────────────────
             if show_hud:
                 visualizer.draw_hud(
                     frame, fps, frame_id,
@@ -322,53 +588,93 @@ def run(
                     session_log.enabled,
                 )
 
-            # Display
+            # ── Enrollment status bar ───────────────────────────────────────────
+            if enroll["active"]:
+                n_caps = len(enroll["crops"])
+                _draw_status_bar(
+                    frame,
+                    f"[c]  Hold still — capturing photo {n_caps + 1}/3 ...",
+                    (0, 220, 255),
+                )
+            elif status_msg and frame_id <= status_msg_until:
+                color = (0, 200, 80) if status_msg.startswith("✔") else (0, 100, 255)
+                _draw_status_bar(frame, status_msg, color)
+
+            # ── Display ─────────────────────────────────────────────────────────
             cv2.imshow(window_name, frame)
 
-            # If static image, wait for keypress before continuing
+            # Static image: wait for keypress before continuing
             wait_ms = 0 if video.is_image else 1
             key = cv2.waitKey(wait_ms) & 0xFF
 
-            if key == ord("q"):
+            # ── Key handling ────────────────────────────────────────────────────
+            if key == ord("q") or key == 27:  # q or ESC
                 logging.info("Quit requested.")
                 break
+
+            elif key == ord("c"):
+                # ── Enroll current face ─────────────────────────────────────────
+                if detect_only or tracker is None:
+                    print("[Enroll] Enable tracking mode (remove --no-track) to enroll.")
+                elif enroll["active"]:
+                    print("[Enroll] Already capturing — please wait.")
+                elif not last_detections:
+                    status_msg = "No face detected — face the camera and try again"
+                    status_msg_until = frame_id + 90
+                    print("[Enroll] No face visible. Look at the camera and press 'c' again.")
+                else:
+                    enroll["active"] = True
+                    enroll["crops"] = []
+                    enroll["next_frame"] = frame_id  # capture first crop immediately
+                    print("[Enroll] Starting capture — hold still...")
+
             elif key == ord("s"):
                 session_log.save_screenshot(frame, frame_id)
+
             elif key == ord("l"):
                 state = session_log.toggle()
                 logging.info("Logging: %s", "ON" if state else "OFF")
+
             elif key == ord("d"):
                 detect_only = not detect_only
                 mode = "detection-only" if detect_only else "tracking"
                 logging.info("Switched to %s mode.", mode)
+
             elif key in (ord("+"), ord("=")):
                 new_t = min(0.99, detector.conf_threshold + 0.05)
                 detector.set_conf_threshold(new_t)
                 logging.info("Confidence threshold: %.2f", new_t)
+
             elif key == ord("-"):
                 new_t = max(0.05, detector.conf_threshold - 0.05)
                 detector.set_conf_threshold(new_t)
                 logging.info("Confidence threshold: %.2f", new_t)
+
             elif key == ord("r") and tracker is not None:
                 tracker.reset()
                 if async_recognizer is not None:
-                    # Evict all cached recognition results when tracks reset
                     for t in last_tracks:
                         async_recognizer.evict(t["track_id"])
                 logging.info("Tracker reset.")
+
             elif key == ord("n"):
-                if async_recognizer is not None:
+                if frame_recognizer is not None:
                     show_recognition = not show_recognition
                     logging.info("Recognition overlay: %s", "ON" if show_recognition else "OFF")
                 else:
-                    logging.info("Recognition not active (start with --recognize).")
+                    # Lazy-init recognition (loads any previously enrolled faces)
+                    try:
+                        print("[Recognition] Loading...")
+                        _try_init_recognition()
+                        print("[Recognition] Ready.")
+                    except Exception as exc:
+                        logging.warning("Could not load recognition: %s", exc)
+                        print("[Recognition] No saved faces found - press 'c' to enroll first.")
+
             elif key in (ord("h"), ord("?")):
                 print(_HELP)
 
-            elif key == 27:  # ESC
-                break
-
-            # For static images: press any key to quit
+            # Static image: any key quits
             if video.is_image:
                 break
 
@@ -381,8 +687,6 @@ def run(
         )
         video.release()
         session_log.close()
-        if async_recognizer is not None:
-            async_recognizer.shutdown()
         cv2.destroyAllWindows()
 
 
@@ -417,7 +721,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--recognize", "-R",
         action="store_true",
-        help="Enable face recognition overlay (requires API server keys).",
+        help="Pre-load face recognition at startup (otherwise loaded on first 'c' press).",
     )
     p.add_argument(
         "--verbose", "-v",
@@ -425,7 +729,6 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Enable DEBUG logging.",
     )
     return p
-
 
 
 def _parse_source(raw: str):
@@ -447,4 +750,3 @@ if __name__ == "__main__":
         verbose=args.verbose,
         recognize=args.recognize,
     )
-

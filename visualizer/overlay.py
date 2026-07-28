@@ -201,24 +201,43 @@ class Visualizer:
             else:
                 cv2.rectangle(frame, (x1, y1), (x2, y2), color, self.box_thickness)
 
-            # Track ID + confidence label
-            label = f"ID {tid}"
-            if self.show_conf:
-                label += f"  {conf:.2f}"
-            _draw_label(frame, label, x1, y1, color, self.font_scale, 1)
+            # ── Label logic ─────────────────────────────────────────────────────
+            # recognition_results=None  → recognition not active, show tracker ID
+            # recognition_results={}   → recognition active (results may be pending)
+            # recognition_results[tid] → result available for this track
+            if recognition_results is None:
+                # Recognition not running — show tracker ID + confidence
+                label = f"ID {tid}"
+                if self.show_conf:
+                    label += f"  {conf:.2f}"
+                label_color = color
 
-            # Recognition name label (below track label)
-            if recognition_results and tid in recognition_results:
+            elif tid in recognition_results:
                 rec = recognition_results[tid]
-                name = rec.get("name", "unknown")
-                matched = rec.get("matched", False)
-                score = rec.get("score", 0.0)
-                # Green for matched identity, yellow for unknown
-                name_color = (0, 220, 80) if matched else (0, 210, 220)
-                name_label = f"{name}  {score:.2f}" if matched else "unknown"
-                # Draw below the box
-                label_y = y2 + int(self.font_scale * 30)
-                _draw_label(frame, name_label, x1, label_y, name_color, self.font_scale, 1)
+                if rec.get("matched"):
+                    # Known identity — show Name [, Age] + score
+                    name = rec.get("name", "?")
+                    age  = rec.get("age")
+                    score = rec.get("score", 0.0)
+                    label = name
+                    if age is not None:
+                        label += f", {age}"
+                    if self.show_conf:
+                        label += f"  {score:.2f}"
+                    label_color = (0, 200, 80)   # green
+                else:
+                    # Recognition ran but no match
+                    label = "Unknown"
+                    label_color = (0, 140, 255)  # amber-orange
+
+            else:
+                # Recognition active but result not yet available for this track
+                label = f"ID {tid}"
+                if self.show_conf:
+                    label += f"  {conf:.2f}"
+                label_color = color
+
+            _draw_label(frame, label, x1, y1, label_color, self.font_scale, 1)
 
         return frame
 
